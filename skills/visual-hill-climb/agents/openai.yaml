@@ -1,0 +1,5 @@
+interface:
+  display_name: "Visual Hill Climb"
+  short_description: "Score and polish UI screens to 10/10 with a critic council"
+policy:
+  allow_implicit_invocation: false
