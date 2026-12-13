@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Safely stop and drop a worktree-bound or standalone cloned Pilot bench
+# (macOS & Linux), killing any stray processes rooted in that bench path,
+# dropping all sites (--no-backup), dropping the bench, and optionally
+# pruning orphaned wt-* benches.
+
+usage() {
+  cat <<'USAGE'
+Usage: pilot-worktree-teardown [OPTIONS]
+
+Options:
+  --bench NAME   Bench name to tear down (default: read from $GIT_DIR/pilot-bench)
+  --if-bound     Exit 0 quietly if this checkout has no $GIT_DIR/pilot-bench (ideal for T3 runOnSettle)
+  --no-prune     Do not run pilot-worktree-prune afterward
+  -h, --help     Show this help
+USAGE
+}
+
+resolve_path() {
+  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+export PATH="$HOME/pilot/bin:$HOME/.local/bin:$PATH"
+if [ -d "$HOME/.local/share/mise/shims" ]; then
+  export PATH="$HOME/.local/share/mise/shims:$PATH"
+fi
+
+BENCH_NAME=""
+IF_BOUND=0
+DO_PRUNE=1
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --bench|-b) BENCH_NAME="$2"; shift 2 ;;
+    --if-bound) IF_BOUND=1; shift ;;
+    --no-prune) DO_PRUNE=0; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+  esac
+done
+
+SCRIPT_DIR="$(dirname "$(resolve_path "$0")")"
+BENCHES_DIR="$HOME/pilot/benches"
+GIT_DIR="$(git rev-parse --git-dir 2>/dev/null || true)"
+[ -n "$GIT_DIR" ] && GIT_DIR="$(resolve_path "$GIT_DIR")"
+
+if [ -z "$BENCH_NAME" ]; then
+  if [ -n "$GIT_DIR" ] && [ -f "$GIT_DIR/pilot-bench" ]; then
+    BENCH_NAME="$(tr -d '[:space:]' < "$GIT_DIR/pilot-bench")"
+  elif [ "$IF_BOUND" -eq 1 ]; then
+    if [ "$DO_PRUNE" -eq 1 ]; then
+      [ -x "$SCRIPT_DIR/pilot-worktree-prune" ] && "$SCRIPT_DIR/pilot-worktree-prune" || true
+    fi
+    exit 0
+  else
+    echo "Error: pass --bench <name> or run inside a worktree with \$GIT_DIR/pilot-bench." >&2
+    exit 1
+  fi
+fi
+
+# Never drop protected benches
+case "$BENCH_NAME" in
+  dev|docs16|poc|*_golden|*_pilot)
+    echo "Refusing to tear down protected bench '$BENCH_NAME'." >&2
+    exit 1
+    ;;
+esac
+for p in ${PILOT_PROTECTED_BENCHES:-}; do
+  if [ "$BENCH_NAME" = "$p" ]; then
+    echo "Refusing to tear down protected bench '$BENCH_NAME'." >&2
+    exit 1
+  fi
+done
+
+BENCH_DIR="$BENCHES_DIR/$BENCH_NAME"
+if [ ! -d "$BENCH_DIR" ]; then
+  echo "Bench '$BENCH_NAME' does not exist at $BENCH_DIR."
+  if [ -n "$GIT_DIR" ] && [ -f "$GIT_DIR/pilot-bench" ] && [ "$(tr -d '[:space:]' < "$GIT_DIR/pilot-bench")" = "$BENCH_NAME" ]; then
+    rm -f "$GIT_DIR/pilot-bench"
+  fi
+  exit 0
+fi
+
+REAL_BENCH_DIR="$(resolve_path "$BENCH_DIR")"
+
+echo "==> Stopping bench '$BENCH_NAME'..."
+pilot -b "$BENCH_NAME" stop 2>/dev/null || true
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl --user stop "pilot-wt-${BENCH_NAME}.service" >/dev/null 2>&1 || true
+  systemctl --user reset-failed "pilot-wt-${BENCH_NAME}.service" >/dev/null 2>&1 || true
+fi
+
+# Clean up any leftover processes referencing this exact bench path, skipping
+# our entire ancestor chain (avoids pkill -f self-match hazards on Linux & macOS).
+python3 - "$BENCH_DIR" "$REAL_BENCH_DIR" <<'PY'
+import os, signal, subprocess, sys, time
+from pathlib import Path
+
+needles = {sys.argv[1].rstrip("/") + "/", sys.argv[2].rstrip("/") + "/"}
+
+
+def list_processes():
+    """Return list of (pid, ppid, cmdline) cross-platform."""
+    procs = []
+    if Path("/proc").is_dir():
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                stat = (entry / "stat").read_text()
+                ppid = int(stat.rsplit(")", 1)[1].split()[1])
+                cmdline = (entry / "cmdline").read_bytes().decode("utf-8", errors="ignore").replace("\x00", " ")
+                procs.append((pid, ppid, cmdline))
+            except OSError:
+                continue
+        return procs
+    out = subprocess.check_output(["ps", "-axo", "pid=,ppid=,command="], text=True)
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            procs.append((int(parts[0]), int(parts[1]), parts[2]))
+    return procs
+
+
+def find_target_pids():
+    procs = list_processes()
+    parent_map = {pid: ppid for pid, ppid, _ in procs}
+    skip = set()
+    cur = os.getpid()
+    while cur > 1 and cur not in skip:
+        skip.add(cur)
+        cur = parent_map.get(cur, 0)
+    return [pid for pid, _, cmd in procs if pid not in skip and any(n in cmd for n in needles)]
+
+
+pids = find_target_pids()
+for pid in pids:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+if pids:
+    time.sleep(1.5)
+    for pid in find_target_pids():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+PY
+
+# Drop every site in the bench
+if [ -d "$BENCH_DIR/sites" ]; then
+  for site_path in "$BENCH_DIR/sites"/*; do
+    [ -d "$site_path" ] || continue
+    [ -f "$site_path/site_config.json" ] || continue
+    SITE="$(basename "$site_path")"
+    echo "==> Dropping site '$SITE'..."
+    pilot -y -b "$BENCH_NAME" drop-site "$SITE" --no-backup --force
+  done
+fi
+
+echo "==> Dropping bench '$BENCH_NAME'..."
+pilot -y -b "$BENCH_NAME" drop
+
+if [ -n "$GIT_DIR" ] && [ -f "$GIT_DIR/pilot-bench" ]; then
+  if [ "$(tr -d '[:space:]' < "$GIT_DIR/pilot-bench")" = "$BENCH_NAME" ]; then
+    rm -f "$GIT_DIR/pilot-bench"
+  fi
+fi
+
+if [ "$DO_PRUNE" -eq 1 ]; then
+  [ -x "$SCRIPT_DIR/pilot-worktree-prune" ] && "$SCRIPT_DIR/pilot-worktree-prune" || true
+fi
+
+echo "Done: bench '$BENCH_NAME' removed."

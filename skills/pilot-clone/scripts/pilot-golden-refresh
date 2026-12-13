@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Refresh one or more *_golden Pilot benches at depth 1, shrinking .git with gc,
+# rebuilding assets & migrating baseline sites when upstream commits changed,
+# and recording .last-refreshed. Portable across macOS and Linux.
+
+usage() {
+  cat <<'USAGE'
+Usage: pilot-golden-refresh [--force] [GOLDEN_BENCH ...]
+
+Refreshes the named *_golden benches (or all ~/pilot/benches/*_golden benches
+if none are given) at --depth=1, prunes stray refs/tags, runs git gc, and when
+any app changed (or --force), rebuilds assets, migrates baseline sites, stops
+the bench cleanly, and stamps .last-refreshed.
+USAGE
+}
+
+export PATH="$HOME/pilot/bin:$HOME/.local/bin:$PATH"
+if [ -d "$HOME/.local/share/mise/shims" ]; then
+  export PATH="$HOME/.local/share/mise/shims:$PATH"
+fi
+NODE_MAJOR="$(node -v 2>/dev/null | sed -E 's/^v([0-9]+).*/\1/' || echo 0)"
+if [ "${NODE_MAJOR:-0}" -lt 24 ] && ls -d "$HOME"/.nvm/versions/node/v24.* >/dev/null 2>&1; then
+  export PATH="$(ls -d "$HOME"/.nvm/versions/node/v24.* | sort -V | tail -1)/bin:$PATH"
+fi
+
+FORCE=0
+TARGETS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --force|-f) FORCE=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    -*) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+    *) TARGETS+=("$1"); shift ;;
+  esac
+done
+
+# Portable atomic lockdir (works identically on macOS and Linux without GNU flock)
+LOCK_DIR="/tmp/pilot-golden-refresh.lock.d"
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+  OLD_PID="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+  if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+    echo "Another pilot-golden-refresh (PID $OLD_PID) is already running; exiting." >&2
+    exit 0
+  fi
+  rm -rf "$LOCK_DIR"
+  mkdir "$LOCK_DIR"
+fi
+echo "$$" > "$LOCK_DIR/pid"
+trap 'rm -rf "$LOCK_DIR"' EXIT
+
+BENCHES_DIR="$HOME/pilot/benches"
+
+if [ "${#TARGETS[@]}" -eq 0 ]; then
+  for d in "$BENCHES_DIR"/*_golden; do
+    [ -f "$d/bench.toml" ] && TARGETS+=("$(basename "$d")")
+  done
+fi
+
+if [ "${#TARGETS[@]}" -eq 0 ]; then
+  echo "No *_golden benches found in $BENCHES_DIR."
+  exit 0
+fi
+
+refresh_one() {
+  local bench="$1"
+  local bench_dir="$BENCHES_DIR/$bench"
+  if [ ! -f "$bench_dir/bench.toml" ]; then
+    echo "Skipping '$bench': no bench.toml at $bench_dir" >&2
+    return 1
+  fi
+
+  echo "=== Refreshing golden bench '$bench' ==="
+  pilot -b "$bench" stop 2>/dev/null || true
+
+  local changed=0
+  local app_branches
+  app_branches="$(python3 - "$bench_dir/bench.toml" <<'PY'
+import sys, tomllib
+from pathlib import Path
+data = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+for app in data.get("apps", []):
+    print(f"{app.get('name', '')}\t{app.get('branch', '')}")
+PY
+)"
+
+  while IFS=$'\t' read -r app branch; do
+    [ -n "$app" ] || continue
+    local app_dir="$bench_dir/apps/$app"
+    [ -d "$app_dir/.git" ] || continue
+    [ -n "$branch" ] || branch="$(git -C "$app_dir" rev-parse --abbrev-ref HEAD)"
+
+    local old_sha new_sha
+    old_sha="$(git -C "$app_dir" rev-parse HEAD 2>/dev/null || echo none)"
+
+    echo "  -> $app ($branch)"
+    git -C "$app_dir" config remote.origin.fetch "+refs/heads/${branch}:refs/remotes/origin/${branch}"
+    git -C "$app_dir" fetch --depth=1 --no-tags --force origin "$branch"
+    git -C "$app_dir" checkout -B "$branch" "origin/$branch" --quiet
+    git -C "$app_dir" reset --hard "origin/$branch" --quiet
+    git -C "$app_dir" clean -fd --quiet -e node_modules -e dist
+
+    # Remove stray local branches and tags portably (no GNU xargs -r)
+    local b tag
+    while IFS= read -r b; do
+      [ -n "$b" ] && [ "$b" != "$branch" ] && git -C "$app_dir" branch -D --quiet "$b" || true
+    done < <(git -C "$app_dir" for-each-ref --format='%(refname:short)' refs/heads)
+
+    while IFS= read -r tag; do
+      [ -n "$tag" ] && git -C "$app_dir" tag -d "$tag" >/dev/null 2>&1 || true
+    done < <(git -C "$app_dir" tag -l)
+
+    git -C "$app_dir" gc --prune=now --quiet
+
+    new_sha="$(git -C "$app_dir" rev-parse HEAD)"
+    if [ "$old_sha" != "$new_sha" ]; then
+      echo "     updated: ${old_sha:0:8} -> ${new_sha:0:8}"
+      changed=1
+    fi
+  done <<< "$app_branches"
+
+  if [ "$changed" -eq 1 ] || [ "$FORCE" -eq 1 ]; then
+    echo "  -> Reinstalling Python requirements & building assets..."
+    local editable_args=()
+    for app_dir in "$bench_dir/apps"/*; do
+      [ -f "$app_dir/pyproject.toml" ] || [ -f "$app_dir/setup.py" ] || continue
+      editable_args+=(-e "$app_dir")
+    done
+    if [ "${#editable_args[@]}" -gt 0 ]; then
+      uv pip install --quiet --python "$bench_dir/env/bin/python" "${editable_args[@]}" || true
+    fi
+
+    pilot -b "$bench" set-bench-config watch_apps_js false
+    pilot -b "$bench" processes disable frappe-flow_server 2>/dev/null || true
+    pilot -b "$bench" build
+
+    # Migrate all sites in the golden bench while bench is temporarily running
+    local sites=()
+    for site_path in "$bench_dir/sites"/*; do
+      [ -d "$site_path" ] && [ -f "$site_path/site_config.json" ] && sites+=("$(basename "$site_path")")
+    done
+
+    if [ "${#sites[@]}" -gt 0 ]; then
+      echo "  -> Starting '$bench' briefly to migrate: ${sites[*]}"
+      mkdir -p "$bench_dir/logs"
+      python3 - "$(command -v pilot)" "$bench" "$bench_dir/logs/pilot-refresh.log" <<'PY'
+import subprocess, sys
+with open(sys.argv[3], "ab") as lf:
+    subprocess.Popen(
+        [sys.argv[1], "-b", sys.argv[2], "start"],
+        stdin=subprocess.DEVNULL,
+        stdout=lf,
+        stderr=lf,
+        start_new_session=True,
+    )
+PY
+      local http_port code
+      http_port="$(python3 -c "import tomllib; print(tomllib.load(open('$bench_dir/bench.toml','rb'))['bench']['http_port'])")"
+      for _ in $(seq 1 60); do
+        code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: ${sites[0]}" "http://127.0.0.1:$http_port/api/method/ping" 2>/dev/null || true)"
+        [ "$code" = "200" ] && break
+        sleep 0.5
+      done
+      for s in "${sites[@]}"; do
+        pilot -b "$bench" frappe --site "$s" migrate
+      done
+      pilot -b "$bench" stop 2>/dev/null || true
+    fi
+  else
+    echo "  -> No upstream changes; skipping rebuild and migrate."
+  fi
+
+  date +%s > "$bench_dir/.last-refreshed"
+  echo "=== Done refreshing '$bench' ==="
+}
+
+for t in "${TARGETS[@]}"; do
+  refresh_one "$t"
+done

@@ -1,0 +1,659 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Fast, isolated Pilot worktree bench setup (macOS & Linux).
+# Assembles a worktree-bound bench directly from <app>_golden using Pilot's own
+# Python APIs: symlinks apps/<app> -> this worktree (zero copy), fast-copies
+# read-only upstream apps (APFS CoW on macOS, hardlinks + symlinked node_modules
+# on Linux), and overlaps uv venv + early bench startup with MariaDB site cloning.
+
+usage() {
+  cat <<'USAGE'
+Usage: pilot-worktree-setup [OPTIONS]
+
+Options:
+  --golden NAME        Golden bench name (default: $PILOT_GOLDEN_BENCH or <app>_golden)
+  --golden-site SITE   Golden site name (default: $PILOT_GOLDEN_SITE, golden.localhost, or sole site)
+  --name NAME          Target bench name (default: wt-<app>-<slug>)
+  --rebuild            Force frontend/asset rebuild even if no frontend files changed
+  --migrate            Force bench migrate even if no schema/patch/doctype files changed
+  --no-start           Create and configure bench without starting/migrating
+  -h, --help           Show this help
+USAGE
+}
+
+resolve_path() {
+  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+ensure_env() {
+  export PATH="$HOME/pilot/bin:$HOME/.local/bin:$PATH"
+  if [ -d "$HOME/.local/share/mise/shims" ]; then
+    export PATH="$HOME/.local/share/mise/shims:$PATH"
+  fi
+  local node_major
+  node_major="$(node -v 2>/dev/null | sed -E 's/^v([0-9]+).*/\1/' || echo 0)"
+  if [ "${node_major:-0}" -lt 24 ] && ls -d "$HOME"/.nvm/versions/node/v24.* >/dev/null 2>&1; then
+    export PATH="$(ls -d "$HOME"/.nvm/versions/node/v24.* | sort -V | tail -1)/bin:$PATH"
+  fi
+}
+
+GOLDEN="${PILOT_GOLDEN_BENCH:-}"
+GOLDEN_SITE="${PILOT_GOLDEN_SITE:-}"
+BENCH_NAME=""
+FORCE_REBUILD=0
+FORCE_MIGRATE=0
+NO_START=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --golden) GOLDEN="$2"; shift 2 ;;
+    --golden-site) GOLDEN_SITE="$2"; shift 2 ;;
+    --name) BENCH_NAME="$2"; shift 2 ;;
+    --rebuild) FORCE_REBUILD=1; shift ;;
+    --migrate) FORCE_MIGRATE=1; shift ;;
+    --no-start) NO_START=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+  esac
+done
+
+ensure_env
+START_TS="$(date +%s)"
+SCRIPT_DIR="$(dirname "$(resolve_path "$0")")"
+
+BENCHES_DIR="$HOME/pilot/benches"
+WT_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [ -z "$WT_ROOT" ]; then
+  echo "Error: run pilot-worktree-setup inside a git repository/worktree." >&2
+  exit 1
+fi
+WT_ROOT="$(resolve_path "$WT_ROOT")"
+GIT_DIR="$(resolve_path "$(git rev-parse --git-dir)")"
+
+if [ -f "$GIT_DIR/pilot-bench" ]; then
+  EXISTING="$(tr -d '[:space:]' < "$GIT_DIR/pilot-bench")"
+  if [ -n "$EXISTING" ] && [ -f "$BENCHES_DIR/$EXISTING/bench.toml" ]; then
+    echo "Worktree is already bound to bench '$EXISTING' ($BENCHES_DIR/$EXISTING)."
+    exit 0
+  fi
+  rm -f "$GIT_DIR/pilot-bench"
+fi
+
+# Detect Frappe app name from pyproject.toml or */hooks.py (matches Pilot Workspace.app_name)
+APP="$(python3 - "$WT_ROOT" <<'PY'
+import sys, tomllib
+from pathlib import Path
+
+root = Path(sys.argv[1])
+pyproject = root / "pyproject.toml"
+name = ""
+if pyproject.is_file():
+    try:
+        name = str(tomllib.loads(pyproject.read_text()).get("project", {}).get("name", "")).replace("-", "_")
+    except Exception:
+        name = ""
+if not name:
+    pkgs = [p.parent.name for p in root.glob("*/hooks.py")]
+    if len(pkgs) == 1:
+        name = pkgs[0]
+if not name or not (root / name / "hooks.py").is_file():
+    sys.exit(1)
+print(name)
+PY
+)" || {
+  echo "Error: could not detect a Frappe app in $WT_ROOT (missing pyproject.toml / <app>/hooks.py)." >&2
+  exit 1
+}
+
+if [ -z "$GOLDEN" ]; then
+  GOLDEN="${APP}_golden"
+fi
+
+GOLDEN_DIR="$BENCHES_DIR/$GOLDEN"
+if [ ! -f "$GOLDEN_DIR/bench.toml" ]; then
+  echo "Error: golden bench '$GOLDEN' not found at $GOLDEN_DIR." >&2
+  echo "Create it first (see pilot-clone SKILL.md Section 7) or pass --golden <name>." >&2
+  exit 1
+fi
+
+if [ ! -d "$GOLDEN_DIR/apps/$APP" ]; then
+  echo "Error: golden bench '$GOLDEN' does not have app '$APP'." >&2
+  exit 1
+fi
+
+# Discover golden baseline site
+if [ -z "$GOLDEN_SITE" ]; then
+  if [ -d "$GOLDEN_DIR/sites/${APP}-golden.localhost" ]; then
+    GOLDEN_SITE="${APP}-golden.localhost"
+  elif [ -d "$GOLDEN_DIR/sites/golden.localhost" ]; then
+    GOLDEN_SITE="golden.localhost"
+  else
+    GOLDEN_SITE="$(python3 - "$GOLDEN_DIR" <<'PY'
+import sys
+from pathlib import Path
+sites_dir = Path(sys.argv[1]) / "sites"
+sites = sorted(p.name for p in sites_dir.iterdir() if p.is_dir() and (p / "site_config.json").is_file())
+print(sites[0] if len(sites) == 1 else "")
+PY
+)"
+  fi
+fi
+
+if [ -z "$GOLDEN_SITE" ] || [ ! -f "$GOLDEN_DIR/sites/$GOLDEN_SITE/site_config.json" ]; then
+  echo "Error: could not find baseline site in '$GOLDEN'. Pass --golden-site <site>." >&2
+  exit 1
+fi
+
+# Pick unique bench name (strip leading/trailing hyphens AFTER truncation so DNS label is valid)
+if [ -z "$BENCH_NAME" ]; then
+  SLUG="$(basename "$WT_ROOT" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g' | cut -c1-24 | sed -E 's/^-+|-+$//g')"
+  [ -n "$SLUG" ] || SLUG="work"
+  BASE="wt-${APP}-${SLUG}"
+  BENCH_NAME="$BASE"
+  N=2
+  while [ -e "$BENCHES_DIR/$BENCH_NAME" ]; do
+    BENCH_NAME="${BASE}-${N}"
+    N=$((N + 1))
+  done
+fi
+
+SITE="${BENCH_NAME}.localhost"
+BENCH_DIR="$BENCHES_DIR/$BENCH_NAME"
+GOLDEN_APP_SHA="$(git -C "$GOLDEN_DIR/apps/$APP" rev-parse HEAD 2>/dev/null || true)"
+SETUP_LOG="/tmp/pilot-worktree-setup-${BENCH_NAME}.log"
+exec > >(tee -a "$SETUP_LOG") 2>&1
+echo "=== pilot-worktree-setup ($(date -u +%Y-%m-%dT%H:%M:%SZ)) bench=$BENCH_NAME app=$APP wt=$WT_ROOT ==="
+
+# Detect whether frontend rebuild or DB migrate is needed relative to golden
+NEED_BUILD="$FORCE_REBUILD"
+NEED_DEPS=0
+NEED_MIGRATE="$FORCE_MIGRATE"
+if [ -n "$GOLDEN_APP_SHA" ] && git -C "$WT_ROOT" cat-file -e "${GOLDEN_APP_SHA}^{commit}" 2>/dev/null; then
+  CHANGED="$(git -C "$WT_ROOT" diff --name-only "$GOLDEN_APP_SHA"..HEAD; git -C "$WT_ROOT" status --porcelain | awk '{print $NF}')"
+  if [ "$NEED_BUILD" -eq 0 ]; then
+    if echo "$CHANGED" | grep -qE '(package\.json|package-lock\.json|yarn\.lock)'; then
+      NEED_DEPS=1
+      NEED_BUILD=1
+    elif echo "$CHANGED" | grep -qE '(^dashboard/|^frontend/|^packages/|/public/|\.bundle\.)'; then
+      NEED_BUILD=1
+    fi
+  fi
+  if [ "$NEED_MIGRATE" -eq 0 ] && [ -n "$CHANGED" ]; then
+    if echo "$CHANGED" | grep -qE '(patches\.txt|/patches/|/doctype/|hooks\.py|/fixtures/|/workspace/|/custom/|/report/|/page/|/web_form/|/print_format/|/notification/|/onboarding|/number_card/|/dashboard_chart/|\.json$)'; then
+      NEED_MIGRATE=1
+    fi
+  fi
+else
+  [ "$NEED_BUILD" -eq 0 ] && NEED_BUILD=1
+  [ "$NEED_MIGRATE" -eq 0 ] && NEED_MIGRATE=1
+fi
+
+CREATED=0
+cleanup_on_error() {
+  local rc=$?
+  if [ "$rc" -ne 0 ] && [ "$CREATED" -eq 1 ]; then
+    echo "Setup failed (exit $rc); see $SETUP_LOG. Rolling back bench '$BENCH_NAME'..." >&2
+    rm -f "$GIT_DIR/pilot-bench"
+    "$SCRIPT_DIR/pilot-worktree-teardown" --bench "$BENCH_NAME" --no-prune >/dev/null 2>&1 || true
+  fi
+  exit "$rc"
+}
+trap cleanup_on_error EXIT
+
+start_bench_bg() {
+  mkdir -p "$BENCH_DIR/logs"
+  local unit_name="pilot-wt-${BENCH_NAME}"
+  if command -v systemd-run >/dev/null 2>&1 && systemctl --user list-units --no-pager >/dev/null 2>&1; then
+    systemctl --user stop "${unit_name}.service" >/dev/null 2>&1 || true
+    systemctl --user reset-failed "${unit_name}.service" >/dev/null 2>&1 || true
+    systemd-run --user --unit="$unit_name" \
+      --description="Pilot worktree bench $BENCH_NAME" \
+      --property="Environment=PATH=$PATH" \
+      --property="StandardOutput=append:$BENCH_DIR/logs/pilot-start.log" \
+      --property="StandardError=append:$BENCH_DIR/logs/pilot-start.log" \
+      "$(command -v pilot)" -b "$BENCH_NAME" start >/dev/null
+  else
+    python3 - "$(command -v pilot)" "$BENCH_NAME" "$BENCH_DIR/logs/pilot-start.log" <<'PY'
+import subprocess, sys
+with open(sys.argv[3], "ab") as lf:
+    subprocess.Popen(
+        [sys.argv[1], "-b", sys.argv[2], "start"],
+        stdin=subprocess.DEVNULL,
+        stdout=lf,
+        stderr=lf,
+        start_new_session=True,
+    )
+PY
+  fi
+}
+
+STARTED_IN_PARALLEL=0
+if [ "$NO_START" -eq 0 ] && [ "$NEED_BUILD" -eq 0 ]; then
+  STARTED_IN_PARALLEL=1
+fi
+
+echo "==> Fast-cloning bench '$GOLDEN' -> '$BENCH_NAME' + site '$GOLDEN_SITE' -> '$SITE' (parallel env & DB)..."
+CREATED=1
+
+PILOT_ROOT="$(resolve_path "$HOME/pilot")"
+PILOT_BIN="$(command -v pilot)"
+python3 - "$PILOT_ROOT" "$GOLDEN_DIR" "$BENCH_DIR" "$BENCH_NAME" "$APP" "$WT_ROOT" "$GOLDEN_SITE" "$SITE" "$STARTED_IN_PARALLEL" "$PILOT_BIN" <<'PY'
+import copy
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+(
+    pilot_root,
+    golden_dir,
+    bench_dir,
+    bench_name,
+    target_app,
+    wt_root,
+    golden_site_name,
+    target_site_name,
+    start_in_parallel_flag,
+    pilot_bin,
+) = sys.argv[1:]
+
+sys.path.insert(0, pilot_root)
+
+from pilot.core.bench import Bench
+from pilot.core.bench.artifacts import BenchArtifacts
+from pilot.core.site.clone import SiteClone
+from pilot.core.site.clone_database import SiteDatabaseClone
+from pilot.core.site.clone_runtime import CloneRuntime
+from pilot.core.site.login import site_url
+from pilot.core.site.provisioning import register_with_provider, should_enable_ssl
+from pilot.internal.atomic_file import exclusive_file_lock
+from pilot.internal.private_files import PrivateFile
+from pilot.managers.environment import PythonEnvManager
+
+t_all = time.perf_counter()
+source = Bench(Path(golden_dir))
+target_path = Path(bench_dir)
+wt_path = Path(wt_root)
+start_in_parallel = start_in_parallel_flag == "1"
+
+
+def fast_copy_tree(src: Path, dst: Path) -> None:
+    """APFS CoW on macOS, hardlinks on Linux same-FS, falling back to reflink/regular copy."""
+    if sys.platform == "darwin":
+        res = subprocess.run(["cp", "-cR", str(src), str(dst)], capture_output=True)
+        if res.returncode == 0:
+            return
+        if dst.exists():
+            shutil.rmtree(dst)
+        subprocess.run(["cp", "-a", str(src), str(dst)], check=True)
+        return
+    res = subprocess.run(["cp", "-al", str(src), str(dst)], capture_output=True)
+    if res.returncode != 0:
+        if dst.exists():
+            shutil.rmtree(dst)
+        subprocess.run(["cp", "-a", "--reflink=auto", str(src), str(dst)], check=True)
+
+
+def copy_git_dir(src_git: Path, dst_git: Path) -> None:
+    """Keep .git/objects CoW/hardlinked (fast, immutable) and copy mutable metadata."""
+    dst_git.mkdir(parents=True, exist_ok=True)
+    for entry in src_git.iterdir():
+        if entry.name == "objects":
+            fast_copy_tree(entry, dst_git / "objects")
+        else:
+            subprocess.run(["cp", "-a", str(entry), str(dst_git / entry.name)], check=True)
+
+
+def fast_copy_upstream_app(src_app: Path, dst_app: Path) -> None:
+    """Fast-copy upstream read-only app while symlinking node_modules (depth 0 & 1)."""
+    dst_app.mkdir(parents=True, exist_ok=True)
+    for entry in src_app.iterdir():
+        dst_entry = dst_app / entry.name
+        if entry.name == "node_modules" and entry.is_dir():
+            dst_entry.symlink_to(entry)
+        elif entry.name == ".git" and entry.is_dir():
+            copy_git_dir(entry, dst_entry)
+        elif entry.is_dir() and not entry.is_symlink() and (entry / "node_modules").is_dir():
+            dst_entry.mkdir(parents=True, exist_ok=True)
+            for child in entry.iterdir():
+                if child.name == "node_modules" and child.is_dir():
+                    (dst_entry / "node_modules").symlink_to(child)
+                else:
+                    fast_copy_tree(child, dst_entry / child.name)
+        else:
+            fast_copy_tree(entry, dst_entry)
+
+
+def start_bench_unit(bench: Bench) -> None:
+    (bench.path / "logs").mkdir(parents=True, exist_ok=True)
+    unit_name = f"pilot-wt-{bench_name}"
+    log_path = bench.path / "logs" / "pilot-start.log"
+    if shutil.which("systemd-run") and subprocess.run(
+        ["systemctl", "--user", "list-units", "--no-pager"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0:
+        subprocess.run(["systemctl", "--user", "stop", f"{unit_name}.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["systemctl", "--user", "reset-failed", f"{unit_name}.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(
+            [
+                "systemd-run",
+                "--user",
+                f"--unit={unit_name}",
+                f"--description=Pilot worktree bench {bench_name}",
+                f"--property=Environment=PATH={os.environ['PATH']}",
+                f"--property=StandardOutput=append:{log_path}",
+                f"--property=StandardError=append:{log_path}",
+                pilot_bin,
+                "-b",
+                bench_name,
+                "start",
+            ],
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
+    else:
+        with open(log_path, "ab") as lf:
+            subprocess.Popen(
+                [pilot_bin, "-b", bench_name, "start"],
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=lf,
+                start_new_session=True,
+            )
+
+
+def wait_port(port: int, timeout: float = 15.0) -> bool:
+    deadline = time.perf_counter() + timeout
+    while time.perf_counter() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                return True
+        except OSError:
+            time.sleep(0.2)
+    return False
+
+
+# Phase 1: Assemble bench skeleton, apps, and assets
+t0 = time.perf_counter()
+dest = Bench.create_at(target_path, bench_name, db_type=source.config.db_type)
+for attr in (
+    "python_version",
+    "mariadb",
+    "postgres",
+    "workers",
+    "socketio_backend",
+    "install_dev_extra",
+    "enable_code_editor",
+    "lite_mode",
+):
+    setattr(dest.config, attr, copy.deepcopy(getattr(source.config, attr)))
+
+dest.config.apps = [copy.deepcopy(app.config) for app in source.apps()]
+configured_repos = {app.name: app.repo for app in source.config.apps}
+for app_cfg in dest.config.apps:
+    if app_cfg.name == target_app:
+        app_cfg.path = str(wt_path)
+    else:
+        app_cfg.path = ""
+        app_cfg.repo = app_cfg.repo or configured_repos.get(app_cfg.name) or str(source.apps_path / app_cfg.name)
+
+dest.config.watch_apps_js = False
+dest.config.watch_admin_js = False
+dest.config.admin.enabled = False
+disabled = set(getattr(source.config.processes, "disabled", []) or [])
+disabled.add("frappe-flow_server")
+dest.config.processes.disabled = sorted(disabled)
+dest.config.write(dest.path)
+dest.create_directories()
+dest.write_common_site_config()
+
+# Link target app directly to worktree; fast-copy read-only upstream apps in parallel
+(dest.apps_path / target_app).symlink_to(wt_path)
+upstream_apps = [app for app in source.apps() if app.config.name != target_app]
+with ThreadPoolExecutor(max_workers=4) as ex:
+    list(ex.map(lambda a: fast_copy_upstream_app(a.path, dest.apps_path / a.config.name), upstream_apps))
+
+src_assets = source.sites_path / "assets"
+if src_assets.is_dir():
+    BenchArtifacts.copy_directory(src_assets, dest.sites_path / "assets")
+BenchArtifacts.relocate_links(source.path.resolve(), dest.path.resolve())
+
+# Point sites/assets/<target_app> to the worktree's public folder
+if (wt_path / target_app / "public").is_dir():
+    dest_asset_link = dest.sites_path / "assets" / target_app
+    if dest_asset_link.is_symlink() or dest_asset_link.is_file():
+        dest_asset_link.unlink()
+    elif dest_asset_link.is_dir():
+        shutil.rmtree(dest_asset_link)
+    dest_asset_link.symlink_to(wt_path / target_app / "public")
+
+dest.write_apps_txt()
+dest.enforce_lite_mode_rules()
+print(f"   [bench+apps+assets: {time.perf_counter()-t0:.2f}s]", flush=True)
+
+
+# Phase 2: Run Python venv creation (+ optional early bench start) IN PARALLEL with DB site clone
+def build_venv_and_maybe_start() -> None:
+    tv = time.perf_counter()
+    env = PythonEnvManager(dest)
+    env.create_venv()
+    env.install_apps(dest.apps())
+    if target_app == "buzz":
+        chk = subprocess.run(
+            [str(dest.python), "-c", "import frappe_factory_bot"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if chk.returncode != 0:
+            subprocess.run(
+                [
+                    "uv",
+                    "pip",
+                    "install",
+                    "--quiet",
+                    "--python",
+                    str(dest.python),
+                    "frappe-factory-bot @ git+https://github.com/harshtandiya/frappe_factory_bot.git",
+                ],
+                check=True,
+            )
+    print(f"   [uv venv + editable apps: {time.perf_counter()-tv:.2f}s]", flush=True)
+    if start_in_parallel:
+        ts = time.perf_counter()
+        start_bench_unit(dest)
+        print(f"   [started bench unit early: {time.perf_counter()-ts:.2f}s]", flush=True)
+
+
+source_site = source.site(golden_site_name)
+clone = SiteClone(source_site, dest, target_site_name, "admin")
+with exclusive_file_lock(dest.path.parent / f"clone-site-{target_site_name}"):
+    wildcard = clone.validate()
+    site = dest.site(target_site_name)
+    config = clone.site_config
+    database = SiteDatabaseClone(source_site, site, config)
+    site.path.mkdir(mode=0o700)
+    try:
+        site.config.route = register_with_provider(dest, target_site_name) if wildcard else None
+        clone.route_registered = site.config.route is not None
+        site.config.ssl = (
+            site.config.route.public_tls if site.config.route else should_enable_ssl(dest, target_site_name)
+        )
+        routing = {"ssl": site.config.ssl}
+        if site.config.route:
+            routing["route"] = site.config.route.to_dict()
+        config["host_name"] = site_url(target_site_name, routing, dest.config)
+        PrivateFile(site.path / "site_config.json").write_text(json.dumps(config, indent=2))
+
+        td = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            env_future = ex.submit(build_venv_and_maybe_start)
+            db_future = ex.submit(clone.prepare, site, database, lambda msg: print(f"   {msg}", flush=True))
+            db_future.result()
+            print(f"   [site DB + uploads: {time.perf_counter()-td:.2f}s]", flush=True)
+            env_future.result()
+
+        if start_in_parallel:
+            wait_port(dest.config.redis.cache_port, timeout=10.0)
+
+        tf = time.perf_counter()
+        with CloneRuntime(dest, allow_existing=True):
+            clone.finish(site, lambda msg: print(f"   {msg}", flush=True))
+        print(f"   [site finish: {time.perf_counter()-tf:.2f}s]", flush=True)
+    except BaseException as error:
+        clone.rollback(site, database, error, print)
+        raise
+
+# Restore allow_tests, developer_mode, and default_site
+sc_path = dest.sites_path / target_site_name / "site_config.json"
+sc = json.loads(sc_path.read_text())
+sc["allow_tests"] = 1
+sc["developer_mode"] = 1
+sc_path.write_text(json.dumps(sc, indent=1) + "\n")
+
+csc_path = dest.sites_path / "common_site_config.json"
+csc = json.loads(csc_path.read_text()) if csc_path.exists() else {}
+csc["default_site"] = target_site_name
+csc_path.write_text(json.dumps(csc, indent=1) + "\n")
+
+print(f"   [total fast clone phase: {time.perf_counter()-t_all:.2f}s]", flush=True)
+PY
+
+# Record bench binding for Pilot Workspace routing
+printf '%s\n' "$BENCH_NAME" > "$GIT_DIR/pilot-bench"
+
+ensure_node_modules_dir() {
+  local rel="$1"
+  local wt_sub="$WT_ROOT"
+  local gold_sub="$GOLDEN_DIR/apps/$APP"
+  if [ -n "$rel" ]; then
+    wt_sub="$WT_ROOT/$rel"
+    gold_sub="$GOLDEN_DIR/apps/$APP/$rel"
+  fi
+  [ -f "$wt_sub/package.json" ] || return 0
+
+  # Check whether lockfiles match golden so we can safely symlink golden's node_modules
+  local lock_matches=1
+  local lf
+  for lf in yarn.lock package-lock.json package.json; do
+    if [ -f "$wt_sub/$lf" ] || [ -f "$gold_sub/$lf" ]; then
+      if ! cmp -s "$wt_sub/$lf" "$gold_sub/$lf" 2>/dev/null; then
+        lock_matches=0
+        break
+      fi
+    fi
+  done
+
+  if [ "$NEED_DEPS" -eq 0 ] && [ "$lock_matches" -eq 1 ] && [ -d "$gold_sub/node_modules" ]; then
+    if [ ! -e "$wt_sub/node_modules" ]; then
+      ln -s "$gold_sub/node_modules" "$wt_sub/node_modules"
+    fi
+    return 0
+  fi
+
+  # Lockfile changed or golden has no node_modules: never mutate golden via a symlink
+  if [ -L "$wt_sub/node_modules" ]; then
+    rm -f "$wt_sub/node_modules"
+  fi
+  if [ ! -d "$wt_sub/node_modules" ] || [ "$NEED_DEPS" -eq 1 ]; then
+    echo "==> Installing JS dependencies in ${rel:-.}..."
+    local pkg_bak=""
+    # External worktrees live outside bench/apps/, so relative ../../frappe/ui breaks yarn/npm install.
+    # Temporarily point it at this bench's apps/frappe/ui during install, then restore package.json.
+    if grep -q '\.\./\.\./frappe/ui' "$wt_sub/package.json" 2>/dev/null && [ -d "$BENCH_DIR/apps/frappe/ui" ]; then
+      pkg_bak="$(mktemp)"
+      cp "$wt_sub/package.json" "$pkg_bak"
+      python3 - "$wt_sub/package.json" "$BENCH_DIR/apps/frappe/ui" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+p.write_text(p.read_text().replace("../../frappe/ui", sys.argv[2]))
+PY
+    fi
+    local rc=0
+    if [ -f "$wt_sub/yarn.lock" ]; then
+      yarn --cwd "$wt_sub" install --frozen-lockfile || yarn --cwd "$wt_sub" install || rc=$?
+    elif [ -f "$wt_sub/package-lock.json" ]; then
+      npm --prefix "$wt_sub" ci || rc=$?
+    else
+      npm --prefix "$wt_sub" install || rc=$?
+    fi
+    if [ -n "$pkg_bak" ]; then
+      mv "$pkg_bak" "$wt_sub/package.json"
+    fi
+    [ "$rc" -eq 0 ] || return "$rc"
+  fi
+}
+
+# Link (or install if lockfile diverged) node_modules so builds, unit tests, and dev servers work out of the box
+for _nm_rel in "" "dashboard" "frontend" "$APP/builder_plugin"; do
+  ensure_node_modules_dir "$_nm_rel"
+done
+
+if [ "$NEED_BUILD" -eq 1 ]; then
+  echo "==> Building assets for $APP..."
+  # When dashboard/package.json references ../../frappe/ui, running `pilot build --app`
+  # may invoke `cd dashboard && yarn install` which fails in external worktrees. Run the
+  # app's build steps directly against the already-linked node_modules, then link assets.
+  if [ -f "$WT_ROOT/dashboard/package.json" ] && grep -q '\.\./\.\./frappe/ui' "$WT_ROOT/dashboard/package.json" 2>/dev/null; then
+    if [ -f "$WT_ROOT/package.json" ] && grep -q '"tailwind:build"' "$WT_ROOT/package.json"; then
+      yarn --cwd "$WT_ROOT" tailwind:build
+    fi
+    if [ -f "$WT_ROOT/package.json" ] && grep -q '"build:builder_plugin"' "$WT_ROOT/package.json"; then
+      yarn --cwd "$WT_ROOT/$APP/builder_plugin" build
+    fi
+    if grep -q '"build"' "$WT_ROOT/dashboard/package.json"; then
+      yarn --cwd "$WT_ROOT/dashboard" build
+    fi
+    if [ -f "$WT_ROOT/dashboard/buildPlugins.js" ]; then
+      (cd "$WT_ROOT/dashboard" && node buildPlugins.js)
+    fi
+    # Build any Frappe esbuild desk bundles / page islands (without re-running yarn build)
+    "$BENCH_DIR/env/bin/python" -m frappe.utils.bench_helper frappe build --app "$APP" --production 2>/dev/null || true
+  else
+    pilot -b "$BENCH_NAME" build --app "$APP"
+  fi
+fi
+
+HTTP_PORT="$(python3 -c "import tomllib; print(tomllib.load(open('$BENCH_DIR/bench.toml','rb'))['bench']['http_port'])")"
+
+if [ "$NO_START" -eq 0 ]; then
+  if [ "$STARTED_IN_PARALLEL" -eq 0 ]; then
+    echo "==> Starting bench '$BENCH_NAME' in background..."
+    start_bench_bg
+  fi
+  READY=0
+  for _ in $(seq 1 60); do
+    HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $SITE" "http://127.0.0.1:$HTTP_PORT/api/method/ping" 2>/dev/null || true)"
+    if [ "$HTTP_CODE" = "200" ]; then
+      READY=1
+      break
+    fi
+    sleep 0.5
+  done
+  if [ "$READY" -ne 1 ]; then
+    echo "Error: bench '$BENCH_NAME' did not become ready on port $HTTP_PORT. Tail of log:" >&2
+    tail -n 40 "$BENCH_DIR/logs/pilot-start.log" >&2 || true
+    exit 1
+  fi
+  if [ "$NEED_MIGRATE" -eq 1 ]; then
+    echo "==> Running migrate on $SITE (schema/patch files changed)..."
+    pilot -b "$BENCH_NAME" frappe --site "$SITE" migrate
+  else
+    echo "==> Skipping migrate (no schema/patch/doctype changes vs $GOLDEN)."
+  fi
+fi
+
+ELAPSED="$(( $(date +%s) - START_TS ))"
+trap - EXIT
+echo ""
+echo "Ready in ${ELAPSED}s!"
+echo "  Bench: $BENCH_NAME ($BENCH_DIR)"
+echo "  Site:  http://$SITE:$HTTP_PORT  (Administrator / admin)"
+echo "  Bound: $GIT_DIR/pilot-bench"

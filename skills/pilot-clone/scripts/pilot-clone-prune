@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Prune standalone cloned Pilot benches whose checked-out feature branches all
+# have merged PRs, no open PRs, and no uncommitted, unpushed, or stashed work.
+# Never touches protected benches (dev, docs16, poc, *_golden, *_pilot, wt-*).
+
+usage() {
+  cat <<'USAGE'
+Usage: pilot-clone-prune [--dry-run]
+
+Drops standalone cloned benches where every app checkout is clean, has no
+unpushed commits or stashes, and every non-default branch has a merged PR
+and no open PR on GitHub.
+USAGE
+}
+
+resolve_path() {
+  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+DRY_RUN=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run|-n) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+  esac
+done
+
+export PATH="$HOME/pilot/bin:$HOME/.local/bin:$PATH"
+BENCHES_DIR="$HOME/pilot/benches"
+TEARDOWN_BIN="$(dirname "$(resolve_path "$0")")/pilot-worktree-teardown"
+
+[ -d "$BENCHES_DIR" ] || exit 0
+
+is_protected() {
+  local name="$1"
+  case "$name" in
+    dev|docs16|poc|*_golden|*_pilot|wt-*) return 0 ;;
+  esac
+  for p in ${PILOT_PROTECTED_BENCHES:-}; do
+    [ "$name" = "$p" ] && return 0
+  done
+  return 1
+}
+
+FOUND=0
+for bench_dir in "$BENCHES_DIR"/*; do
+  [ -d "$bench_dir" ] || continue
+  [ -f "$bench_dir/bench.toml" ] || continue
+  bench="$(basename "$bench_dir")"
+  is_protected "$bench" && continue
+
+  SAFE=1
+  HAS_MERGED_FEATURE=0
+  REASON=""
+
+  for app_dir in "$bench_dir/apps"/*; do
+    [ -d "$app_dir/.git" ] || [ -f "$app_dir/.git" ] || continue
+    app="$(basename "$app_dir")"
+
+    dirty="$(git -C "$app_dir" status --porcelain -- . ':!dashboard/components.d.ts' ':!dashboard/yarn.lock' 2>/dev/null || true)"
+    if [ -n "$dirty" ]; then
+      SAFE=0; REASON="$app has uncommitted changes"; break
+    fi
+
+    unpushed="$(git -C "$app_dir" log --all --not --remotes --oneline 2>/dev/null || true)"
+    if [ -n "$unpushed" ]; then
+      SAFE=0; REASON="$app has unpushed commits"; break
+    fi
+
+    stashes="$(git -C "$app_dir" stash list 2>/dev/null || true)"
+    if [ -n "$stashes" ]; then
+      SAFE=0; REASON="$app has stashes"; break
+    fi
+
+    branch="$(git -C "$app_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)"
+    case "$branch" in
+      HEAD|main|master|develop|version-*) continue ;;
+    esac
+
+    remote_url="$(git -C "$app_dir" remote get-url origin 2>/dev/null || true)"
+    repo_slug="$(python3 - "$remote_url" <<'PY'
+import re, sys
+url = sys.argv[1].strip()
+m = re.search(r'github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$', url)
+print(m.group(1) if m else "")
+PY
+)"
+    if [ -z "$repo_slug" ]; then
+      SAFE=0; REASON="$app branch '$branch' has non-GitHub origin"; break
+    fi
+
+    open_count="$(gh pr list --repo "$repo_slug" --head "$branch" --state open --json number --jq 'length' 2>/dev/null || echo 1)"
+    if [ "${open_count:-1}" -gt 0 ]; then
+      SAFE=0; REASON="$app branch '$branch' has an open PR"; break
+    fi
+
+    merged_count="$(gh pr list --repo "$repo_slug" --head "$branch" --state merged --json number --jq 'length' 2>/dev/null || echo 0)"
+    if [ "${merged_count:-0}" -eq 0 ]; then
+      SAFE=0; REASON="$app branch '$branch' has no merged PR"; break
+    fi
+
+    HAS_MERGED_FEATURE=1
+  done
+
+  if [ "$SAFE" -eq 1 ] && [ "$HAS_MERGED_FEATURE" -eq 1 ]; then
+    FOUND=1
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[dry-run] would prune merged clone '$bench'"
+    else
+      echo "==> Pruning merged clone '$bench'..."
+      "$TEARDOWN_BIN" --bench "$bench" --no-prune
+    fi
+  elif [ "$DRY_RUN" -eq 1 ]; then
+    [ -n "$REASON" ] || REASON="no merged feature branch checked out"
+    echo "[dry-run] keeping '$bench' ($REASON)"
+  fi
+done
+
+if [ "$FOUND" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
+  echo "No merged standalone clones to prune."
+fi

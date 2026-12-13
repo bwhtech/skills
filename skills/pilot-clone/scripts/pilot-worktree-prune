@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Sweep any wt-* Pilot benches whose linked external worktree directory
+# no longer exists on disk (macOS & Linux).
+
+usage() {
+  cat <<'USAGE'
+Usage: pilot-worktree-prune [--dry-run]
+
+Drops any wt-* benches whose linked worktree path (in bench.toml or apps/ symlink)
+no longer exists on disk.
+USAGE
+}
+
+resolve_path() {
+  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+DRY_RUN=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run|-n) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+  esac
+done
+
+BENCHES_DIR="$HOME/pilot/benches"
+TEARDOWN_BIN="$(dirname "$(resolve_path "$0")")/pilot-worktree-teardown"
+
+[ -d "$BENCHES_DIR" ] || exit 0
+
+ORPHANS="$(python3 - "$BENCHES_DIR" <<'PY'
+import sys, tomllib
+from pathlib import Path
+
+benches_dir = Path(sys.argv[1])
+for bench_dir in sorted(benches_dir.glob("wt-*")):
+    toml_path = bench_dir / "bench.toml"
+    if not toml_path.is_file():
+        continue
+    orphaned = False
+    reasons = []
+    try:
+        data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        for app in data.get("apps", []):
+            linked = app.get("path")
+            if linked and not Path(linked).exists():
+                orphaned = True
+                reasons.append(f"{app.get('name')} -> {linked} (missing)")
+    except Exception:
+        pass
+    apps_dir = bench_dir / "apps"
+    if apps_dir.is_dir():
+        for entry in apps_dir.iterdir():
+            if entry.is_symlink() and not entry.exists():
+                orphaned = True
+                reasons.append(f"apps/{entry.name} -> {entry.readlink()} (dangling)")
+    if orphaned:
+        print(f"{bench_dir.name}\t{'; '.join(reasons)}")
+PY
+)"
+
+if [ -z "$ORPHANS" ]; then
+  echo "No orphaned wt-* benches found."
+  exit 0
+fi
+
+while IFS=$'\t' read -r bench reason; do
+  [ -n "$bench" ] || continue
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[dry-run] would drop $bench ($reason)"
+  else
+    echo "==> Pruning orphaned worktree bench $bench ($reason)..."
+    "$TEARDOWN_BIN" --bench "$bench" --no-prune
+  fi
+done <<< "$ORPHANS"
